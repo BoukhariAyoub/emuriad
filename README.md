@@ -107,6 +107,7 @@ The failures above stop being possible:
 | Bare `adb shell` picking a device at random | refused; you must name your own serial |
 | Booting the wrong AVD on a recycled port | a launch must use the port *and* AVD you reserved |
 | `./gradlew installDebug` hitting every connected device | refused unless `ANDROID_SERIAL` names your own device |
+| Google's `android input`/`install`/`layout` picking a device, or `android emulator stop` | refused unless `--device` names your own device; `android emulator start/stop/remove` always refused |
 | A device still carrying the last agent's state | pool instances start from a snapshot and are shut down on release |
 | Testing the wrong build | `emuriad doctor` checks the installed APK is your checkout's |
 | Locks outliving the session | leases expire after 4h idle and are reclaimable |
@@ -219,8 +220,9 @@ same commands as `check-in`, `check-out` and `extend-stay`.
 
 Always target your own serial explicitly — `adb -s <your-serial> …`, never bare
 `adb shell`. Gradle's `install*`/`connected*` tasks need it inline:
-`ANDROID_SERIAL=emulator-5556 ./gradlew installDebug`. Every allowed device command
-refreshes your lease.
+`ANDROID_SERIAL=emulator-5556 ./gradlew installDebug`. Google's Android CLI needs
+`--device`: `android input --device=emulator-5556 tap text=Submit`. Every allowed
+device command refreshes your lease.
 
 ### Identity is the AVD, not the port
 

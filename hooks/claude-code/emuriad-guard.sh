@@ -128,6 +128,7 @@ RE_COPY='adb[^&]*[[:space:]](push|pull)([[:space:]]|$)'
 RE_BOOT='(^|[[:space:]/])emulator[[:space:]]'
 RE_CONTROL='adb[^&]*[[:space:]](emu|reboot|root|unroot|remount)([[:space:]]|$)'
 RE_WAIT='wait-for-'
+RE_ANDROID_VERB='(^|[/[:space:]])android[[:space:]]+(-[^[:space:]]+[[:space:]]+)*(input|layout|screen|install|run|profiler|device)([[:space:]]|$)'
 
 classify_activity() {
   (( ACTIVITY_DONE )) && return 0
@@ -144,6 +145,18 @@ classify_activity() {
   elif [[ "$c" =~ $RE_GRADLE_TEST ]]; then
     verb="Running tests"
     [[ "$c" =~ $RE_GRADLE_TASK ]] && target="${BASH_REMATCH[1]}"
+
+  # Google's Android CLI: one verb per device subcommand.
+  elif [[ "$c" =~ $RE_ANDROID_VERB ]]; then
+    case "${BASH_REMATCH[3]}" in
+      input) verb="Driving UI" ;;
+      layout|screen) verb="Inspecting UI" ;;
+      install) verb="Installing" ;;
+      run) verb="Launching" ;;
+      profiler) verb="Profiling" ;;
+      device) verb="Mirroring" ;;
+    esac
+    [[ "$c" =~ $RE_APK ]] && target="$(tail_path "${BASH_REMATCH[1]}")"
 
   # Install / launch / reset.
   elif [[ "$c" =~ $RE_INSTALL ]]; then
@@ -416,6 +429,56 @@ if [[ -n "$gradle_segments" ]] \
     case "$serial" in
       \$*) deny "Spell ANDROID_SERIAL out literally (ANDROID_SERIAL=emulator-NNNN) — a \$variable can't be checked against your claim. $CLAIM_HINT" ;;
       emulator-*) require_owned "$serial" ;;
+    esac
+  done
+fi
+
+# --- Google's Android CLI (`android …`): its device commands pick a device on
+# their own when --device is left out, exactly like bare adb, and with --device
+# they reach any serial without going through adb at all -- so none of the rules
+# above ever saw them. Device commands need --device naming a lock this session
+# owns (a physical or network serial passes, as with adb -s). `android emulator
+# start|stop|remove` boot on a port nobody reserved, or shut down / delete
+# another agent's device, so they are refused outright. Everything else (sdk,
+# docs, skills, build, preview, screen resolve, emulator list) touches no device.
+# The words after `android` are read from SCMD, skipping its global options;
+# the --device value from CMD, because a quoted value is stripped from SCMD. ---
+RE_ANDROID_CLI='(^|[/[:space:](])android[[:space:]]+.*'
+android_segments="$(printf '%s\n' "$SCMD" | tr ';|&' '\n\n\n' | grep -oE "$RE_ANDROID_CLI" || true)"
+android_needs_device=0
+while IFS= read -r seg; do
+  [[ -n "$seg" ]] || continue
+  seg="${seg#*android}"
+  sub1="" sub2="" skip_next=0
+  set -f  # a selector such as text=* must not glob against the cwd
+  for word in $seg; do
+    if (( skip_next )); then skip_next=0; continue; fi
+    case "$word" in
+      --sdk|--device) skip_next=1; continue ;;
+      -*) continue ;;
+    esac
+    if [[ -z "$sub1" ]]; then sub1="$word"; else sub2="$word"; break; fi
+  done
+  set +f
+  case "$sub1 $sub2" in
+    "emulator start"|"emulator stop"|"emulator remove")
+      deny "android emulator $sub2 is refused: it boots on a port nobody reserved, or stops or deletes a device another agent may hold. Boot with the command emuriad check-in prints, and release with emuriad check-out <serial>. $CLAIM_HINT" ;;
+    "input "*|"install "*|"run "*|"layout "*|"screen capture"|"device hub"|"profiler systemtrace"|"profiler heapdump")
+      android_needs_device=1
+      printf '%s\n' "$seg" | grep -qE -- '(^|[[:space:]])--device([[:space:]=]|$)' \
+        || deny "android $sub1 without --device picks a device on its own, which may be another agent's emulator. Target your claimed serial: android $sub1 --device=<your-serial> … $(availability_hint)" ;;
+  esac
+done <<<"$android_segments"
+if (( android_needs_device )); then
+  android_devices="$(printf '%s\n' "$CMD" | grep -oE -- "--device[[:space:]=]+[\"']?[^[:space:]\"';&|]+" \
+    | sed -E "s/^--device[[:space:]=]+[\"']?//" | sort -u)"
+  [[ -z "$android_devices" ]] && deny "Spell --device out literally (--device=emulator-NNNN) so it can be checked against your claim. $CLAIM_HINT"
+  for serial in $android_devices; do
+    case "$serial" in
+      \$*) deny "Spell --device out literally (--device=emulator-NNNN) — a \$variable can't be checked against your claim. $CLAIM_HINT" ;;
+      emulator-*) require_owned "$serial" ;;
+      *) [[ -d "$AVD_HOME/$serial.avd" ]] \
+           && deny "--device=$serial names an AVD, which can't be checked against your claim. Pass the serial your check-in printed (emulator-NNNN). $CLAIM_HINT" ;;
     esac
   done
 fi

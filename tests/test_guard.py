@@ -156,6 +156,62 @@ class GuardTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(expected, self.decide(command))
 
+    # --- Google's Android CLI ------------------------------------------------------------
+
+    def test_android_cli_device_commands_need_an_owned_serial(self):
+        cli = "~/Library/Android/sdk/cmdline-tools/latest/bin/android"
+        cases = {
+            f"android input --device={MINE} tap text=Go": "allow",
+            f"android input --device {MINE} text \"a b\" id=phone_input": "allow",
+            f"android --verbose layout --device={MINE} --pretty": "allow",
+            f"{cli} screen capture --device={MINE} -o s.png": "allow",
+            f"android install --device={MINE} --apks=app.apk": "allow",
+            f"android run --device=\"{MINE}\" --apks=app.apk": "allow",
+            f"android profiler heapdump capture --device={MINE}": "allow",
+            "android input --device=R5CT1234ABC tap text=Go": "allow",   # physical serial, as adb -s
+            f"android input --device={THEIRS} tap text=Go": "deny",
+            "android input --device=emulator-5700 tap text=Go": "deny",  # claimed by nobody
+            f"android layout --device={THEIRS}": "deny",
+            f"android install --device={THEIRS} --apks=app.apk": "deny",
+            f"android device hub --device={THEIRS}": "deny",
+            "android input tap text=Go": "deny",
+            "android layout": "deny",
+            "android install --apks=app.apk": "deny",
+            "android run :app": "deny",
+            "android screen capture -o s.png": "deny",
+            "android device hub": "deny",
+            "android profiler systemtrace record": "deny",
+            "android layout --device=$SERIAL": "deny",
+            f"android layout --device={POOL}": "deny",                    # an AVD name, not a serial
+            f"adb -s {MINE} shell ls && android layout": "deny",
+        }
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(expected, self.decide(command))
+
+    def test_android_cli_emulator_lifecycle_is_refused(self):
+        for command in ("android emulator start Pixel_9", f"android emulator stop {THEIRS}",
+                        f"android emulator stop {MINE}", "android emulator stop", "android emulator remove Pixel_9"):
+            with self.subTest(command=command):
+                self.assertEqual("deny", self.decide(command))
+                self.assertIn("emuriad check", self.last_reason)
+
+    def test_android_cli_commands_without_a_device_are_allowed(self):
+        for command in ("android --version", "android update", "android skills update --all",
+                        "android sdk list --all", "android docs search \"compose\"", "android emulator list",
+                        "android screen resolve --screenshot s.png --string \"#3\"", "android build :app",
+                        "android preview render --fqn a.B", "android analyze app.apk", "android describe",
+                        "cd ~/Dev/Jamble/Jamble-Android && git status", "grep -rn android install.log",
+                        "git commit -m \"Use android input instead of adb\"", "ls ~/Library/Android/sdk"):
+            with self.subTest(command=command):
+                self.assertEqual("allow", self.decide(command))
+
+    def test_android_cli_activity_is_recorded(self):
+        self.decide(f"android input --device={MINE} tap text=Go")
+        self.assertEqual("Driving UI", (self.locks / MINE / "last_used").read_text().strip())
+        self.decide(f"android install --device={MINE} --apks=build/outputs/app-debug.apk")
+        self.assertEqual("Installing\toutputs/app-debug.apk", (self.locks / MINE / "last_used").read_text().strip())
+
     # --- emuriad itself -----------------------------------------------------------------
 
     def test_only_a_command_that_is_one_emuriad_call_skips_the_checks(self):
