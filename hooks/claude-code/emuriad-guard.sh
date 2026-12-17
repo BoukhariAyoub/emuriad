@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# emuriad-guard.sh — Claude Code PreToolUse hook (matcher: Bash).
+# emuriad-guard.sh — Claude Code PreToolUse hook (matcher: Bash), and Cursor's
+# preToolUse hook (matcher: Shell): see the Cursor section below.
 #
 # Refuses shell commands that touch emulator devices this session has not
 # claimed through `emuriad`. Wire it in settings.json; commit that file and
@@ -50,17 +51,64 @@ POOL_AVD_ENV="${EMURIAD_POOL_AVD:-${EMULOCK_POOL_AVD:-${EMULATOR_POOL_AVD:-}}}"
 
 INPUT="$(cat)"
 CMD="$("$JQ" -r '.tool_input.command // empty' <<<"$INPUT" 2>/dev/null)" || exit 0
-SESSION_ID="${CLAUDE_CODE_SESSION_ID:-}"
-[[ -z "$SESSION_ID" ]] && SESSION_ID="$("$JQ" -r '.session_id // empty' <<<"$INPUT" 2>/dev/null)"
-ME="${EMULATOR_LOCK_OWNER:-}"
-[[ -z "$ME" && -n "$SESSION_ID" ]] && ME="claude-code:$SESSION_ID"
-[[ -z "$ME" ]] && ME="manual:$(id -un)"
 
-allow() { exit 0; }  # silence = defer to Claude Code's normal permission flow
+# --- Cursor -------------------------------------------------------------------
+#
+# The same script is Cursor's preToolUse hook (matcher: Shell), wired in
+# ~/.cursor/hooks.json, or run by Cursor from ~/.claude/settings.json when its
+# third-party import is on. A Cursor payload carries conversation_id and
+# cursor_version; Claude Code's never does, so that is how the two are told apart.
+#
+# Cursor gives the agent's shell no per-conversation id: only hooks see
+# conversation_id. So the guard hands the identity to the shell itself: a command
+# that runs emuriad is rewritten (updated_input) to start with
+# `export EMULATOR_LOCK_OWNER=cursor:<conversation_id>;`, and a lock it claims is
+# recorded under the same name the guard checks against. Two chats in one
+# worktree get two identities. A command that sets EMULATOR_LOCK_OWNER to any
+# other value is refused, so one chat cannot claim as another.
+#
+# Cursor reads every hook reply as JSON, and a reply it cannot parse blocks the
+# command, so under Cursor `allow` prints {"permission":"allow"} instead of
+# staying silent, and `deny` uses Cursor's flat format.
+CURSOR_ID=""
+if [[ -z "${CLAUDE_CODE_SESSION_ID:-}" ]]; then
+  CURSOR_ID="$("$JQ" -r 'if (.cursor_version // .conversation_id) then (.conversation_id // .session_id // "") else "" end' <<<"$INPUT" 2>/dev/null)"
+  [[ "$CURSOR_ID" =~ ^[A-Za-z0-9._-]+$ ]] || CURSOR_ID=""
+fi
+
+SESSION_ID="${CLAUDE_CODE_SESSION_ID:-}"
+[[ -z "$SESSION_ID" && -z "$CURSOR_ID" ]] && SESSION_ID="$("$JQ" -r '.session_id // empty' <<<"$INPUT" 2>/dev/null)"
+if [[ -n "$CURSOR_ID" ]]; then
+  # Before EMULATOR_LOCK_OWNER: the shell's claims are made under this name (see above).
+  ME="cursor:$CURSOR_ID"
+else
+  ME="${EMULATOR_LOCK_OWNER:-}"
+  [[ -z "$ME" && -n "$SESSION_ID" ]] && ME="claude-code:$SESSION_ID"
+  [[ -z "$ME" ]] && ME="manual:$(id -un)"
+fi
+
+RE_RUNS_EMURIAD='(^|[;&|(/[:space:]])(emuriad|emulock)([[:space:]]|$)'
+
+allow() {
+  if [[ -z "$CURSOR_ID" ]]; then
+    exit 0  # silence = defer to Claude Code's normal permission flow
+  fi
+  if [[ "${SCMD:-$CMD}" =~ $RE_RUNS_EMURIAD && "$CMD" != *EMULATOR_LOCK_OWNER=* ]]; then
+    "$JQ" -c --arg cmd "export EMULATOR_LOCK_OWNER=$ME; $CMD" \
+      '{permission:"allow", updated_input:((.tool_input // {}) + {command:$cmd})}' <<<"$INPUT"
+  else
+    printf '{"permission":"allow"}\n'
+  fi
+  exit 0
+}
 
 deny() { # deny <agent+user message>
-  "$JQ" -n --arg m "$1" \
-    '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$m}}'
+  if [[ -n "$CURSOR_ID" ]]; then
+    "$JQ" -nc --arg m "$1" '{permission:"deny", user_message:$m, agent_message:$m}'
+  else
+    "$JQ" -n --arg m "$1" \
+      '{hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$m}}'
+  fi
   exit 0
 }
 
@@ -328,6 +376,19 @@ strip_prose() {
 }
 SCMD="$(printf '%s\n' "$CMD" | strip_prose)"
 
+# --- Cursor: the identity is the guard's to hand out (see the Cursor section) ---
+if [[ -n "$CURSOR_ID" ]]; then
+  for claimed in $(printf '%s\n' "$CMD" | grep -oE "EMULATOR_LOCK_OWNER=[\"']?[^[:space:]\"';&|]*" \
+      | sed -E "s/^EMULATOR_LOCK_OWNER=[\"']?//"); do
+    [[ "$claimed" == "$ME" ]] && continue
+    deny "EMULATOR_LOCK_OWNER=$claimed is not this conversation's identity ($ME). Run emuriad without setting EMULATOR_LOCK_OWNER — the guard adds the right value."
+  done
+  RE_EMPTY_OWNER="(^|[^A-Za-z0-9_])EMULATOR_LOCK_OWNER=([\"']{2})?([[:space:];&|]|\$)"
+  if printf '%s\n' "$CMD" | grep -qE "$RE_EMPTY_OWNER"; then
+    deny "EMULATOR_LOCK_OWNER must not be emptied in a Cursor chat: emuriad would claim as manual:\$USER. Run emuriad without setting it — the guard adds the right value."
+  fi
+fi
+
 has_adb=0
 echo "$SCMD" | grep -qE '(^|[/[:space:];&|(])adb([[:space:]]|$)' && has_adb=1
 
@@ -382,9 +443,10 @@ while IFS= read -r boot; do
   fi
 done <<<"$boots"
 
-# --- emuriad itself: always allowed. Nothing to spoof-check here —
-# nothing rewrites this command on its way here, so EMULATOR_LOCK_OWNER (if set
-# at all) comes from this session's own environment. ---
+# --- emuriad itself: always allowed. Under Claude Code there is nothing to
+# spoof-check: nothing rewrites this command on its way here, so
+# EMULATOR_LOCK_OWNER (if set at all) comes from this session's own environment.
+# Under Cursor the check above already ran, and allow adds the identity. ---
 # Only a command that IS one emuriad call: `*emuriad*` let anything through
 # that merely mentioned the word, such as `cd ~/src/emuriad && adb -s <theirs> ...`.
 # Anything chained falls through to the checks below, which an emuriad call passes.

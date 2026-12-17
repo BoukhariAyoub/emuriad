@@ -237,5 +237,93 @@ class GuardTest(unittest.TestCase):
                 self.assertEqual(expected, self.decide(command))
 
 
+CONVERSATION = "0b6f6a1e-7c1d-4f0e-9a51-3c2d1e0f9a77"
+CURSOR_ME = f"cursor:{CONVERSATION}"
+CURSOR_MINE = "emulator-5603"
+
+
+class CursorGuardTest(unittest.TestCase):
+    """The same guard as Cursor's preToolUse hook: flat replies, identity from conversation_id."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.locks = self.tmp / "locks"
+        for serial, owner in ((CURSOR_MINE, CURSOR_ME), (THEIRS, "cursor:another-chat"), (MINE, ME)):
+            path = self.locks / serial
+            path.mkdir(parents=True)
+            (path / "meta").write_text(f"SERIAL={serial}\nOWNER_ID={owner}\nOWNER_BRANCH=feature/x\n")
+            (path / "last_used").touch()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def reply(self, command: str) -> dict:
+        # Cursor's preToolUse payload: no session_id, no CLAUDE_CODE_SESSION_ID in the env.
+        payload = json.dumps({
+            "conversation_id": CONVERSATION, "generation_id": "g1", "cursor_version": "2.3.0",
+            "hook_event_name": "preToolUse", "tool_name": "Shell",
+            "tool_input": {"command": command, "working_directory": "/w"},
+        })
+        base = {k: v for k, v in os.environ.items()
+                if not k.startswith(("EMURIAD_", "EMULOCK_", "EMULATOR_", "CLAUDE_CODE_"))}
+        out = subprocess.run(["/bin/bash", str(GUARD)], input=payload, capture_output=True, text=True,
+                             env={**base, "EMULATOR_LOCK_DIR": str(self.locks)})
+        self.assertEqual(0, out.returncode, out.stderr)
+        # Cursor blocks a command whose hook reply is not JSON, so there is always one.
+        return json.loads(out.stdout)
+
+    def decide(self, command: str) -> str:
+        return self.reply(command)["permission"]
+
+    def test_every_reply_is_cursor_json(self):
+        for command in ("git status", "", f"adb -s {THEIRS} shell ls"):
+            with self.subTest(command=command):
+                self.assertIn(self.decide(command), ("allow", "deny"))
+
+    def test_identity_is_the_conversation(self):
+        self.assertEqual("allow", self.decide(f"adb -s {CURSOR_MINE} shell ls"))
+        self.assertEqual("deny", self.decide(f"adb -s {THEIRS} shell ls"))
+        # A Claude Code session's device is not this chat's either.
+        self.assertEqual("deny", self.decide(f"adb -s {MINE} shell ls"))
+
+    def test_a_deny_carries_its_reason_to_the_agent_and_the_user(self):
+        out = self.reply("adb kill-server")
+        self.assertEqual("deny", out["permission"])
+        self.assertIn("kill-server", out["agent_message"])
+        self.assertEqual(out["agent_message"], out["user_message"])
+
+    def test_an_emuriad_command_gets_the_conversation_identity(self):
+        for command in ("emuriad check-in --pool", "cd /w && emuriad status", "/opt/homebrew/bin/emuriad doctor"):
+            with self.subTest(command=command):
+                out = self.reply(command)
+                self.assertEqual("allow", out["permission"])
+                self.assertEqual(f"export EMULATOR_LOCK_OWNER={CURSOR_ME}; {command}",
+                                 out["updated_input"]["command"])
+                self.assertEqual("/w", out["updated_input"]["working_directory"])
+
+    def test_other_commands_are_not_rewritten(self):
+        for command in ("git status", f"adb -s {CURSOR_MINE} shell ls", "echo 'run emuriad later'"):
+            with self.subTest(command=command):
+                self.assertNotIn("updated_input", self.reply(command))
+
+    def test_a_chat_cannot_claim_as_another(self):
+        self.assertEqual("deny", self.decide("EMULATOR_LOCK_OWNER=cursor:another-chat emuriad check-in --pool"))
+        self.assertEqual("deny", self.decide("export EMULATOR_LOCK_OWNER=claude-code:x; emuriad check-in"))
+        self.assertEqual("deny", self.decide("EMULATOR_LOCK_OWNER= emuriad check-in --pool"))
+        self.assertEqual("deny", self.decide("EMULATOR_LOCK_OWNER='' emuriad check-in --pool"))
+        # Its own identity, already added, passes untouched.
+        out = self.reply(f"export EMULATOR_LOCK_OWNER={CURSOR_ME}; emuriad check-in --pool")
+        self.assertEqual("allow", out["permission"])
+        self.assertNotIn("updated_input", out)
+
+    def test_claude_code_payloads_are_unchanged(self):
+        # No conversation_id / cursor_version: Claude Code's silent allow, nested deny.
+        payload = json.dumps({"session_id": SESSION, "tool_input": {"command": "emuriad status"}})
+        out = subprocess.run(["/bin/bash", str(GUARD)], input=payload, capture_output=True, text=True,
+                             env={**os.environ, "EMULATOR_LOCK_DIR": str(self.locks),
+                                  "CLAUDE_CODE_SESSION_ID": SESSION})
+        self.assertEqual("", out.stdout.strip())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -214,6 +214,65 @@ class CliTest(unittest.TestCase):
         self.assertFalse(skill.is_symlink())
         self.assertTrue((skill / "SKILL.md").is_file())
 
+    # --- init: Cursor -------------------------------------------------------------------
+
+    def cursor_hooks(self) -> dict:
+        return json.loads((self.home / ".cursor" / "hooks.json").read_text())
+
+    def test_init_leaves_cursor_alone_when_it_is_not_installed(self):
+        out = self.run_cli("init", "--yes", "--no-skill")
+        self.assertEqual(0, out.returncode, out.stderr)
+        self.assertNotIn("cursor:", out.stdout)
+        self.assertFalse((self.home / ".cursor").exists())
+
+    def test_init_wires_cursor_and_keeps_its_other_hooks(self):
+        (self.home / ".cursor").mkdir()
+        (self.home / ".cursor" / "hooks.json").write_text(json.dumps(
+            {"version": 1, "hooks": {"afterFileEdit": [{"command": "./format.sh"}]}}))
+        out = self.run_cli("init", "--yes", "--no-skill")
+        self.assertEqual(0, out.returncode, out.stderr)
+        hooks = self.cursor_hooks()["hooks"]
+        self.assertEqual([{"command": "./format.sh"}], hooks["afterFileEdit"])
+        (entry,) = hooks["preToolUse"]
+        self.assertTrue(entry["command"].endswith("emuriad guard"), entry)
+        self.assertEqual("Shell", entry["matcher"])
+        again = self.run_cli("init", "--yes", "--no-skill")
+        self.assertIn("cursor: guard already wired", again.stdout)
+        self.assertEqual(hooks, self.cursor_hooks()["hooks"])
+
+    def test_init_replaces_the_pre_emuriad_cursor_hooks(self):
+        (self.home / ".cursor").mkdir()
+        (self.home / ".cursor" / "hooks.json").write_text(json.dumps({"version": 1, "hooks": {
+            "preToolUse": [{"command": "hooks/emulator-identity.sh", "matcher": "Shell"}],
+            "beforeShellExecution": [{"command": "hooks/emulator-guard.sh", "matcher": "adb|emulator"}],
+        }}))
+        out = self.run_cli("init", "--yes", "--no-skill")
+        self.assertIn("replaces the pre-emuriad emulator hooks", out.stdout)
+        hooks = self.cursor_hooks()["hooks"]
+        self.assertNotIn("beforeShellExecution", hooks)
+        self.assertEqual(1, len(hooks["preToolUse"]))
+        self.assertIn("emuriad guard", hooks["preToolUse"][0]["command"])
+
+    def test_init_no_cursor_and_project_cursor(self):
+        (self.home / ".cursor").mkdir()
+        self.run_cli("init", "--yes", "--no-skill", "--no-cursor")
+        self.assertFalse((self.home / ".cursor" / "hooks.json").exists())
+        out = self.run_cli("init", "--project", "--yes", "--no-skill", "--cursor")
+        self.assertEqual(0, out.returncode, out.stderr)
+        hooks = json.loads((self.repo / ".cursor" / "hooks.json").read_text())
+        self.assertEqual("emuriad guard", hooks["hooks"]["preToolUse"][0]["command"])
+
+    def test_doctor_flags_pre_emuriad_cursor_hooks(self):
+        (self.home / ".cursor").mkdir()
+        (self.home / ".cursor" / "hooks.json").write_text(
+            json.dumps({"hooks": {"beforeShellExecution": [{"command": "hooks/emulator-guard.sh"}]}}))
+        out = self.run_cli("doctor")
+        self.assertIn("pre-emuriad emulator hooks", out.stdout)
+        self.run_cli("init", "--yes", "--no-skill")
+        out = self.run_cli("doctor")
+        self.assertNotIn("pre-emuriad", out.stdout)
+        self.assertIn("Cursor: guard wired in", out.stdout)
+
     def test_init_refuses_invalid_json(self):
         (self.home / ".claude" / "settings.json").write_text("{ nope")
         out = self.run_cli("init", "--yes", "--no-skill")

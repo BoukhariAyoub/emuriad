@@ -153,8 +153,11 @@ emuriad init
    the change and stops: a hook decides which commands an agent may run, so wiring it
    is a step for a person, not for an agent.
 
+3. when Cursor is installed (`~/.cursor` exists), adds the same guard to
+   `~/.cursor/hooks.json` as a `preToolUse` hook. See [Harness support](#harness-support).
+
 For a team, `emuriad init --project` writes the hook and a copy of the skill into the
-repo's `.claude/` instead; commit them and every contributor who has emuriad
+repo's `.claude/` (and `.cursor/hooks.json` when the repo has `.cursor/`) instead; commit them and every contributor who has emuriad
 installed is covered. Nothing else is needed per project.
 
 Without Homebrew: `git clone https://github.com/BoukhariAyoub/emuriad.git && cd emuriad && ./install.sh`,
@@ -367,6 +370,17 @@ gets a useful dashboard.
 
 **Claude Code** is enforced — it exposes a stable per-session id in the shell
 environment, so the guard and the CLI always agree on who "this session" is.
+
+**Cursor** is enforced by the same guard, run as a `preToolUse` hook (matcher `Shell`).
+Cursor gives only its hooks the conversation id, never the agent's shell, so the guard
+hands it over: a command that runs `emuriad` is rewritten to start with
+`export EMULATOR_LOCK_OWNER=cursor:<conversation_id>;`, and the lock is recorded under
+the name the guard checks. Two chats in one worktree are two identities. A command that
+sets `EMULATOR_LOCK_OWNER` to anything else is refused. Cursor also runs the hooks in
+`~/.claude/settings.json` while its third-party import is on (the default), so the
+guard may run twice in Cursor; both runs decide the same. `emuriad init` replaces the
+pre-emuriad `emulator-guard.sh` / `emulator-identity.sh` Cursor hooks, and
+`emuriad doctor` warns while they are still wired.
 
 Anything else (a bare terminal, another agent runner) falls back to
 `manual:$USER` and is **advisory only**: the locks still coordinate, but nothing
