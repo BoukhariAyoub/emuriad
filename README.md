@@ -378,7 +378,9 @@ hands it over: a command that runs `emuriad` is rewritten to start with
 the name the guard checks. Two chats in one worktree are two identities. A command that
 sets `EMULATOR_LOCK_OWNER` to anything else is refused. Cursor also runs the hooks in
 `~/.claude/settings.json` while its third-party import is on (the default), so the
-guard may run twice in Cursor; both runs decide the same. `emuriad init` replaces the
+guard may run twice in Cursor. Both runs decide the same only when both hooks run
+the same emuriad version: an older guard (0.3.4 and before) reads a Cursor chat as
+`manual:$USER` and refuses its devices, so upgrade every place the guard is wired. `emuriad init` replaces the
 pre-emuriad `emulator-guard.sh` / `emulator-identity.sh` Cursor hooks, and
 `emuriad doctor` warns while they are still wired.
 
