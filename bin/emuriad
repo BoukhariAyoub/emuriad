@@ -11,6 +11,9 @@
 #   1. EMULATOR_LOCK_OWNER    explicit override, honoured first if set. For an
 #                             external driver, or a harness whose shell exposes no
 #                             stable per-session id of its own. Normally unset.
+#                             Under Cursor the guard sets it to cursor:<conversation_id>
+#                             on every command that runs emuriad (Cursor gives the
+#                             shell no id of its own).
 #   2. CLAUDE_CODE_SESSION_ID Claude Code exposes a stable per-session id directly
 #                             in the shell environment. Recorded as "claude-code:<id>".
 #   3. manual:$(id -un)       last resort for a bare human shell (no agent
@@ -35,7 +38,7 @@
 #   emuriad doctor                                      is emuriad installed and enforced?
 #   emuriad doctor <serial> [VARIANT] [--fix] [--json]  is this device ready to test on?
 #   emuriad evidence start|shot|note|stop|render ...    record proof of an on-device test
-#   emuriad init [--project] [--dry-run] [--yes]        install the skill and wire the guard
+#   emuriad init [--project] [--dry-run] [--yes] [--no-cursor]  install the skill, wire the guard
 #   emuriad guard                                       the PreToolUse hook itself (stdin: payload)
 #   emuriad version
 #
@@ -96,7 +99,7 @@
 
 set -euo pipefail
 
-VERSION="0.3.4"
+VERSION="0.3.5"
 LOCK_ROOT="${EMULATOR_LOCK_DIR:-$HOME/.emulator-locks}"
 IDLE_TTL="${EMULATOR_LOCK_IDLE_TTL:-14400}"
 BOOT_GRACE=600
@@ -863,6 +866,32 @@ guard_wired_in() {
   return 1
 }
 
+# Cursor runs the same guard as a preToolUse hook from ~/.cursor/hooks.json or
+# the project's .cursor/hooks.json, or from ~/.claude/settings.json through its
+# third-party import. Called inside cmd_doctor_install, so good/warn/say exist.
+cursor_doctor() {
+  local cursor_home="${EMURIAD_CURSOR_HOME:-$HOME/.cursor}" f found="" legacy=""
+  local files=("$cursor_home/hooks.json" "$(project_root)/.cursor/hooks.json")
+  [[ -d "$cursor_home" || -f "${files[1]}" ]] || return 0
+  for f in "${files[@]}"; do
+    [[ -f "$f" ]] || continue
+    grep -qE '(emuriad|emulock)[^"]* guard' "$f" 2>/dev/null && found="${found:+$found, }$f"
+    grep -qE 'emulator-(guard|identity)\.sh' "$f" 2>/dev/null && legacy="${legacy:+$legacy, }$f"
+  done
+  if [[ -n "$legacy" ]]; then
+    warn "Cursor runs pre-emuriad emulator hooks ($legacy). They check identities
+         emuriad no longer records, so they refuse your own devices. Replace them:
+
+             emuriad init"
+  fi
+  if [[ -n "$found" ]]; then
+    good "Cursor: guard wired in $found"
+  else
+    say "note" "Cursor: guard not in hooks.json. Cursor still runs it from ~/.claude/settings.json
+         while its third-party import is on (the default); emuriad init wires it directly."
+  fi
+}
+
 # Report whether enforcement is actually wired up, and print the fix if it is
 # not. Strictly read-only.
 cmd_doctor_install() {
@@ -925,6 +954,8 @@ cmd_doctor_install() {
              emuriad init"
     fi
   fi
+
+  cursor_doctor
 
   local conf; conf="$(conf_dir "$(project_root)")/config"
   if [[ -f "$conf" ]]; then
